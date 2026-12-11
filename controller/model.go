@@ -175,7 +175,7 @@ func getPreferredModelOwners(modelNames []string, groups []string) map[string]st
 	return owners
 }
 
-func buildOpenAIModel(modelName string, ownerByModel map[string]string) dto.OpenAIModels {
+func buildOpenAIModel(modelName string, ownerByModel map[string]string, capabilities dto.ModelCapabilities) dto.OpenAIModels {
 	var oaiModel dto.OpenAIModels
 	if staticModel, ok := openAIModelsMap[modelName]; ok {
 		oaiModel = staticModel
@@ -191,6 +191,7 @@ func buildOpenAIModel(modelName string, ownerByModel map[string]string) dto.Open
 		oaiModel.OwnedBy = owner
 	}
 	oaiModel.SupportedEndpointTypes = model.GetModelSupportEndpointTypes(modelName)
+	oaiModel.ModelCapabilities = capabilities
 	return oaiModel
 }
 
@@ -281,9 +282,20 @@ func ListModels(c *gin.Context, modelType int) {
 	if len(ownerGroups) > 0 {
 		ownerByModel = getPreferredModelOwners(userModelNames, ownerGroups)
 	}
+	// Capability metadata is aggregated only over the channels this user can
+	// already route to, so it never widens model visibility.
+	capabilitiesByModel := map[string]dto.ModelCapabilities{}
+	if len(userModelNames) > 0 {
+		var capabilitiesErr error
+		capabilitiesByModel, capabilitiesErr = model.GetModelCapabilities(userModelNames, ownerGroups)
+		if capabilitiesErr != nil {
+			common.SysLog(common.LogText("GetModelCapabilities error: %v", capabilitiesErr))
+			capabilitiesByModel = map[string]dto.ModelCapabilities{}
+		}
+	}
 	userOpenAiModels := make([]dto.OpenAIModels, 0, len(userModelNames))
 	for _, modelName := range userModelNames {
-		userOpenAiModels = append(userOpenAiModels, buildOpenAIModel(modelName, ownerByModel))
+		userOpenAiModels = append(userOpenAiModels, buildOpenAIModel(modelName, ownerByModel, capabilitiesByModel[modelName]))
 	}
 
 	switch modelType {
