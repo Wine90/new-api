@@ -190,14 +190,29 @@ func PruneChannelModelMetadata(channel *Channel) error {
 		Update(channelModelMetadataColumn, storedChannel.ModelMetadata).Error
 }
 
-// GetModelCapabilities aggregates, for each public model name, the capability
-// metadata of the enabled channels that serve it in the given groups. Only
-// channels the caller can already route to are read, so the result never widens
-// visibility; a model with no channel snapshot has no entry.
+// channelCapabilityView is what one routable channel reports for a public model
+// name. Known is false when the channel serves the model but has no snapshot for
+// the model's upstream id, which makes every capability unknown for that
+// channel.
+type channelCapabilityView struct {
+	Known        bool
+	Capabilities dto.ModelCapabilities
+}
+
+// GetModelCapabilities aggregates, for each public model name, what every
+// routable channel declares for it. A channel is routable when the model is in
+// its model list for one of the given groups, its ability is enabled and the
+// channel is enabled, the same set ListModels already offers the caller. A
+// capability is published only when all of those channels confirm it; a channel
+// without a snapshot, or without that field, keeps the capability unknown
+// instead of letting another channel speak for it.
 func GetModelCapabilities(modelNames []string, groups []string) (map[string]dto.ModelCapabilities, error) {
 	capabilities := make(map[string]dto.ModelCapabilities)
 	names := normalizeLookupValues(modelNames)
-	if len(names) == 0 {
+	groups = normalizeLookupValues(groups)
+	// Without a group there is no routable channel set; never widen the query to
+	// every group.
+	if len(names) == 0 || len(groups) == 0 {
 		return capabilities, nil
 	}
 
@@ -212,21 +227,17 @@ func GetModelCapabilities(modelNames []string, groups []string) (map[string]dto.
 		Select("abilities.model as model, abilities.channel_id as channel_id, channels.model_mapping as model_mapping, channels.model_metadata as model_metadata").
 		Joins("JOIN channels ON abilities.channel_id = channels.id").
 		Where("abilities.model IN ? AND abilities.enabled = ? AND channels.status = ?", names, true, common.ChannelStatusEnabled).
+		Where("abilities."+commonGroupCol+" IN ?", groups).
 		Order("COALESCE(abilities.priority, 0) DESC").
 		Order("abilities.weight DESC").
 		Order("abilities.channel_id ASC")
-	groups = normalizeLookupValues(groups)
-	if len(groups) > 0 {
-		query = query.Where("abilities."+commonGroupCol+" IN ?", groups)
-	}
 	if err := query.Scan(&rows).Error; err != nil {
 		return nil, err
 	}
 
 	type channelSnapshot struct {
-		ChannelID int
-		Mapping   map[string]string
-		Metadata  map[string]dto.ModelCapabilities
+		Mapping  map[string]string
+		Metadata map[string]dto.ModelCapabilities
 	}
 	snapshotByChannel := make(map[int]channelSnapshot)
 	snapshotOf := func(row channelRow) channelSnapshot {
@@ -235,15 +246,14 @@ func GetModelCapabilities(modelNames []string, groups []string) (map[string]dto.
 		}
 		channel := &Channel{Id: row.ChannelID, ModelMapping: row.ModelMapping, ModelMetadata: row.ModelMetadata}
 		snapshot := channelSnapshot{
-			ChannelID: row.ChannelID,
-			Mapping:   channel.modelMappingMap(),
-			Metadata:  channel.GetModelMetadata(),
+			Mapping:  channel.modelMappingMap(),
+			Metadata: channel.GetModelMetadata(),
 		}
 		snapshotByChannel[row.ChannelID] = snapshot
 		return snapshot
 	}
 
-	declaredByModel := make(map[string][]dto.ModelCapabilities)
+	viewsByModel := make(map[string][]channelCapabilityView)
 	seenChannel := make(map[string]map[int]struct{})
 	for _, row := range rows {
 		if _, ok := seenChannel[row.Model]; !ok {
@@ -255,85 +265,49 @@ func GetModelCapabilities(modelNames []string, groups []string) (map[string]dto.
 		seenChannel[row.Model][row.ChannelID] = struct{}{}
 
 		snapshot := snapshotOf(row)
-		declared, ok := snapshot.Metadata[resolveMappedModelName(snapshot.Mapping, row.Model)]
-		if !ok {
-			// A snapshot stored before the model was redirected still describes
-			// the same upstream model, so fall back to the public name.
-			declared, ok = snapshot.Metadata[row.Model]
+		view := channelCapabilityView{}
+		// Only the snapshot of the model's upstream id describes this channel's
+		// model. Falling back to the pre-redirection name would publish the
+		// source model's capabilities as the target's.
+		if declared, ok := snapshot.Metadata[resolveMappedModelName(snapshot.Mapping, row.Model)]; ok && !declared.IsEmpty() {
+			view.Known = true
+			view.Capabilities = declared
 		}
-		if !ok || declared.IsEmpty() {
-			continue
-		}
-		declaredByModel[row.Model] = append(declaredByModel[row.Model], declared)
+		viewsByModel[row.Model] = append(viewsByModel[row.Model], view)
 	}
 
-	for modelName, declared := range declaredByModel {
-		if aggregated, ok := aggregateModelCapabilities(declared); ok {
+	for modelName, views := range viewsByModel {
+		if aggregated, ok := aggregateModelCapabilities(views); ok {
 			capabilities[modelName] = aggregated
 		}
 	}
 	return capabilities, nil
 }
 
-// aggregateModelCapabilities combines the snapshots of every channel serving
-// one public model name without overstating any of them: a boolean is true only
-// when every declaring channel says true, a size is the smallest declared
-// value, and the effort list is their intersection in the first channel's
-// order. A value no channel declares stays unset.
-func aggregateModelCapabilities(declared []dto.ModelCapabilities) (dto.ModelCapabilities, bool) {
-	if len(declared) == 0 {
+// aggregateModelCapabilities combines the views of every routable channel for
+// one public model name without overstating any of them. Every channel must
+// confirm a value before it is published: a boolean needs all channels to
+// declare it (and any false wins), a size needs every channel to declare it
+// (smallest wins), and the effort list is the intersection of every channel's
+// list. A value one channel leaves unknown is dropped for everyone.
+func aggregateModelCapabilities(views []channelCapabilityView) (dto.ModelCapabilities, bool) {
+	if len(views) == 0 {
 		return dto.ModelCapabilities{}, false
 	}
-	aggregated := dto.ModelCapabilities{}
-	var (
-		efforts          []string
-		effortsDeclared  bool
-		declaredDefaults []string
-		summary          *string
-		summaryConflict  bool
-	)
-	for _, capabilities := range declared {
-		aggregated.ContextLength = minDeclaredInt(aggregated.ContextLength, capabilities.ContextLength)
-		aggregated.MaxOutputTokens = minDeclaredInt(aggregated.MaxOutputTokens, capabilities.MaxOutputTokens)
-		aggregated.MaxAllowedSize = minDeclaredInt(aggregated.MaxAllowedSize, capabilities.MaxAllowedSize)
-		if len(capabilities.ReasoningSupportedEfforts) > 0 {
-			if !effortsDeclared {
-				efforts = append([]string(nil), capabilities.ReasoningSupportedEfforts...)
-				effortsDeclared = true
-			} else {
-				efforts = intersectEfforts(efforts, capabilities.ReasoningSupportedEfforts)
-			}
-		}
-		if capabilities.ReasoningDefaultEffort != nil {
-			declaredDefaults = append(declaredDefaults, *capabilities.ReasoningDefaultEffort)
-		}
-		if capabilities.ReasoningSummary != nil {
-			if summary == nil {
-				value := *capabilities.ReasoningSummary
-				summary = &value
-			} else if *summary != *capabilities.ReasoningSummary {
-				summaryConflict = true
-			}
-		}
-		aggregated.SupportsImages = mergeDeclaredBool(aggregated.SupportsImages, capabilities.SupportsImages)
-		aggregated.SupportsReasoning = mergeDeclaredBool(aggregated.SupportsReasoning, capabilities.SupportsReasoning)
-		aggregated.SupportsToolCall = mergeDeclaredBool(aggregated.SupportsToolCall, capabilities.SupportsToolCall)
-		aggregated.OnlyReasoning = mergeDeclaredBool(aggregated.OnlyReasoning, capabilities.OnlyReasoning)
-		aggregated.CanDisableThinking = mergeDeclaredBool(aggregated.CanDisableThinking, capabilities.CanDisableThinking)
+	aggregated := dto.ModelCapabilities{
+		ContextLength:      confirmedIntCapability(views, func(c dto.ModelCapabilities) *int { return c.ContextLength }),
+		MaxOutputTokens:    confirmedIntCapability(views, func(c dto.ModelCapabilities) *int { return c.MaxOutputTokens }),
+		MaxAllowedSize:     confirmedIntCapability(views, func(c dto.ModelCapabilities) *int { return c.MaxAllowedSize }),
+		SupportsImages:     confirmedBoolCapability(views, func(c dto.ModelCapabilities) *bool { return c.SupportsImages }),
+		SupportsReasoning:  confirmedBoolCapability(views, func(c dto.ModelCapabilities) *bool { return c.SupportsReasoning }),
+		SupportsToolCall:   confirmedBoolCapability(views, func(c dto.ModelCapabilities) *bool { return c.SupportsToolCall }),
+		OnlyReasoning:      confirmedBoolCapability(views, func(c dto.ModelCapabilities) *bool { return c.OnlyReasoning }),
+		CanDisableThinking: confirmedBoolCapability(views, func(c dto.ModelCapabilities) *bool { return c.CanDisableThinking }),
+		ReasoningSummary:   confirmedSummary(views),
 	}
-
-	if len(efforts) > 0 {
+	if efforts := confirmedEfforts(views); len(efforts) > 0 {
 		aggregated.ReasoningSupportedEfforts = efforts
-		for _, candidate := range declaredDefaults {
-			if slices.Contains(efforts, candidate) {
-				value := candidate
-				aggregated.ReasoningDefaultEffort = &value
-				break
-			}
-		}
-	}
-	if summary != nil && !summaryConflict {
-		aggregated.ReasoningSummary = summary
+		aggregated.ReasoningDefaultEffort = confirmedDefaultEffort(views, efforts)
 	}
 	if aggregated.IsEmpty() {
 		return dto.ModelCapabilities{}, false
@@ -341,30 +315,112 @@ func aggregateModelCapabilities(declared []dto.ModelCapabilities) (dto.ModelCapa
 	return aggregated, true
 }
 
-func minDeclaredInt(current *int, next *int) *int {
-	if next == nil {
-		return current
+// confirmedBoolCapability reports a boolean only when every routable channel
+// declares it: true when all declare true, false when any declares false, and
+// unknown as soon as one channel does not declare it.
+func confirmedBoolCapability(views []channelCapabilityView, pick func(dto.ModelCapabilities) *bool) *bool {
+	var confirmed *bool
+	for _, view := range views {
+		if !view.Known {
+			return nil
+		}
+		declared := pick(view.Capabilities)
+		if declared == nil {
+			return nil
+		}
+		if confirmed == nil {
+			value := *declared
+			confirmed = &value
+			continue
+		}
+		if !*declared {
+			value := false
+			confirmed = &value
+		}
 	}
-	if current == nil || *next < *current {
-		value := *next
-		return &value
-	}
-	return current
+	return confirmed
 }
 
-func mergeDeclaredBool(current *bool, next *bool) *bool {
-	if next == nil {
-		return current
+// confirmedIntCapability reports a size only when every routable channel
+// declares it, as the smallest declared value.
+func confirmedIntCapability(views []channelCapabilityView, pick func(dto.ModelCapabilities) *int) *int {
+	var confirmed *int
+	for _, view := range views {
+		if !view.Known {
+			return nil
+		}
+		declared := pick(view.Capabilities)
+		if declared == nil {
+			return nil
+		}
+		if confirmed == nil || *declared < *confirmed {
+			value := *declared
+			confirmed = &value
+		}
 	}
-	if current == nil {
-		value := *next
-		return &value
+	return confirmed
+}
+
+// confirmedEfforts reports the effort intersection only when every routable
+// channel declares a non-empty list, ordered like the first channel's list.
+func confirmedEfforts(views []channelCapabilityView) []string {
+	var confirmed []string
+	for index, view := range views {
+		if !view.Known || len(view.Capabilities.ReasoningSupportedEfforts) == 0 {
+			return nil
+		}
+		if index == 0 {
+			confirmed = append([]string(nil), view.Capabilities.ReasoningSupportedEfforts...)
+			continue
+		}
+		confirmed = intersectEfforts(confirmed, view.Capabilities.ReasoningSupportedEfforts)
 	}
-	if !*current || !*next {
-		value := false
-		return &value
+	return confirmed
+}
+
+// confirmedDefaultEffort reports a default effort only when every channel that
+// declares one agrees and that value is inside the published intersection.
+func confirmedDefaultEffort(views []channelCapabilityView, efforts []string) *string {
+	var confirmed *string
+	for _, view := range views {
+		if !view.Known || view.Capabilities.ReasoningDefaultEffort == nil {
+			continue
+		}
+		declared := *view.Capabilities.ReasoningDefaultEffort
+		if confirmed == nil {
+			value := declared
+			confirmed = &value
+			continue
+		}
+		if *confirmed != declared {
+			return nil
+		}
 	}
-	return current
+	if confirmed == nil || !slices.Contains(efforts, *confirmed) {
+		return nil
+	}
+	return confirmed
+}
+
+// confirmedSummary reports a summary mode only when every routable channel
+// declares the same value.
+func confirmedSummary(views []channelCapabilityView) *string {
+	var confirmed *string
+	for _, view := range views {
+		if !view.Known || view.Capabilities.ReasoningSummary == nil {
+			return nil
+		}
+		declared := *view.Capabilities.ReasoningSummary
+		if confirmed == nil {
+			value := declared
+			confirmed = &value
+			continue
+		}
+		if *confirmed != declared {
+			return nil
+		}
+	}
+	return confirmed
 }
 
 func intersectEfforts(base []string, next []string) []string {

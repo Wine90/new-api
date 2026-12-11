@@ -270,60 +270,242 @@ func TestListModelsKeepsLegacyShapeForChannelsWithoutMetadata(t *testing.T) {
 	assert.Equal(t, "openai", legacy["owned_by"])
 }
 
-func TestListModelsAggregatesCapabilityConflictsAcrossChannels(t *testing.T) {
+func TestListModelsPublishesOnlyCapabilitiesEveryRoutableChannelConfirms(t *testing.T) {
 	withSelfUseModeEnabled(t)
 	db := setupModelListControllerTestDB(t)
 	createChannelModelMetadataTestUser(t, 1203, common.RoleCommonUser, "default")
 
+	const confirmedModels = "image-true-only,image-conflict,context-partial,efforts-disjoint,default-conflict,agreed-model"
 	require.NoError(t, db.Create(&[]model.Channel{
-		{Id: 721, Type: constant.ChannelTypeOpenAI, Key: "conflict-key-a", Name: "conflict-a", Group: "default", Status: common.ChannelStatusEnabled, Models: "conflict-model"},
-		{Id: 722, Type: constant.ChannelTypeOpenAI, Key: "conflict-key-b", Name: "conflict-b", Group: "default", Status: common.ChannelStatusEnabled, Models: "conflict-model"},
-		{Id: 723, Type: constant.ChannelTypeOpenAI, Key: "conflict-key-c", Name: "conflict-c", Group: "other", Status: common.ChannelStatusEnabled, Models: "conflict-model"},
+		{Id: 721, Type: constant.ChannelTypeOpenAI, Key: "confirm-key-a", Name: "confirm-a", Group: "default", Status: common.ChannelStatusEnabled, Models: confirmedModels},
+		{Id: 722, Type: constant.ChannelTypeOpenAI, Key: "confirm-key-b", Name: "confirm-b", Group: "default", Status: common.ChannelStatusEnabled, Models: confirmedModels},
+		// A channel of another group must not contribute to this user's view.
+		{Id: 723, Type: constant.ChannelTypeOpenAI, Key: "confirm-key-c", Name: "confirm-c", Group: "other", Status: common.ChannelStatusEnabled, Models: "agreed-model,other-group-model"},
 	}).Error)
 	require.NoError(t, db.Create(&[]model.Ability{
-		{Group: "default", Model: "conflict-model", ChannelId: 721, Enabled: true},
-		{Group: "default", Model: "conflict-model", ChannelId: 722, Enabled: true},
-		// A channel of another group must not contribute to this user's view.
-		{Group: "other", Model: "conflict-model", ChannelId: 723, Enabled: true},
+		{Group: "default", Model: "image-true-only", ChannelId: 721, Enabled: true},
+		{Group: "default", Model: "image-true-only", ChannelId: 722, Enabled: true},
+		{Group: "default", Model: "image-conflict", ChannelId: 721, Enabled: true},
+		{Group: "default", Model: "image-conflict", ChannelId: 722, Enabled: true},
+		{Group: "default", Model: "context-partial", ChannelId: 721, Enabled: true},
+		{Group: "default", Model: "context-partial", ChannelId: 722, Enabled: true},
+		{Group: "default", Model: "efforts-disjoint", ChannelId: 721, Enabled: true},
+		{Group: "default", Model: "efforts-disjoint", ChannelId: 722, Enabled: true},
+		{Group: "default", Model: "default-conflict", ChannelId: 721, Enabled: true},
+		{Group: "default", Model: "default-conflict", ChannelId: 722, Enabled: true},
+		{Group: "default", Model: "agreed-model", ChannelId: 721, Enabled: true},
+		{Group: "default", Model: "agreed-model", ChannelId: 722, Enabled: true},
+		{Group: "other", Model: "agreed-model", ChannelId: 723, Enabled: true},
+		{Group: "other", Model: "other-group-model", ChannelId: 723, Enabled: true},
 	}).Error)
 
-	contextLengthA, contextLengthB, hiddenContextLength := 1000000, 200000, 8000
-	maxOutputA, maxOutputB := 128000, 32000
+	contextA, maxOutputA := 1000000, 128000
+	contextB, maxOutputB := 200000, 32000
+	hiddenContext := 8000
 	trueValue, falseValue := true, false
 	require.NoError(t, model.SaveChannelModelMetadata(721, map[string]dto.ModelCapabilities{
-		"conflict-model": {
-			ContextLength:             &contextLengthA,
+		"image-true-only":  {SupportsImages: &trueValue},
+		"image-conflict":   {SupportsImages: &trueValue},
+		"context-partial":  {ContextLength: &contextA, SupportsImages: &trueValue},
+		"efforts-disjoint": {ReasoningSupportedEfforts: []string{"low"}, ReasoningDefaultEffort: stringPointer("low")},
+		"default-conflict": {ReasoningSupportedEfforts: []string{"high", "max"}, ReasoningDefaultEffort: stringPointer("high")},
+		"agreed-model": {
+			ContextLength:             &contextA,
 			MaxOutputTokens:           &maxOutputA,
-			ReasoningSupportedEfforts: []string{"low", "high", "max"},
-			ReasoningDefaultEffort:    stringPointer("max"),
+			ReasoningSupportedEfforts: []string{"low", "high"},
+			ReasoningDefaultEffort:    stringPointer("high"),
+			ReasoningSummary:          stringPointer("auto"),
 			SupportsImages:            &trueValue,
+			SupportsReasoning:         &trueValue,
 			SupportsToolCall:          &trueValue,
 		},
 	}))
 	require.NoError(t, model.SaveChannelModelMetadata(722, map[string]dto.ModelCapabilities{
-		"conflict-model": {
-			ContextLength:             &contextLengthB,
+		// image-true-only stays undeclared on this channel: unknown.
+		"image-conflict":  {SupportsImages: &falseValue},
+		"context-partial": {SupportsImages: &trueValue},
+		"efforts-disjoint": {
+			ReasoningSupportedEfforts: []string{"max"},
+			ReasoningDefaultEffort:    stringPointer("max"),
+		},
+		"default-conflict": {ReasoningSupportedEfforts: []string{"high", "max"}, ReasoningDefaultEffort: stringPointer("max")},
+		"agreed-model": {
+			ContextLength:             &contextB,
 			MaxOutputTokens:           &maxOutputB,
-			ReasoningSupportedEfforts: []string{"high"},
+			ReasoningSupportedEfforts: []string{"low", "high"},
 			ReasoningDefaultEffort:    stringPointer("high"),
-			SupportsImages:            &falseValue,
+			ReasoningSummary:          stringPointer("auto"),
+			SupportsImages:            &trueValue,
+			SupportsReasoning:         &trueValue,
+			SupportsToolCall:          &trueValue,
 		},
 	}))
 	require.NoError(t, model.SaveChannelModelMetadata(723, map[string]dto.ModelCapabilities{
-		"conflict-model": {ContextLength: &hiddenContextLength},
+		"agreed-model": {ContextLength: &hiddenContext, SupportsImages: &falseValue},
 	}))
 
 	entries := listModelsRaw(t, 1203)
-	conflict, ok := entries["conflict-model"]
+
+	// (a) one channel declares true, the other is unknown -> omitted.
+	imageTrueOnly, ok := entries["image-true-only"]
 	require.True(t, ok)
-	assert.Equal(t, float64(200000), conflict["context_length"], "the smallest declared context wins")
-	assert.Equal(t, float64(32000), conflict["max_output_tokens"], "the smallest declared output wins")
-	assert.Equal(t, false, conflict["supports_images"], "one explicit false wins over true")
-	assert.Equal(t, true, conflict["supports_tool_call"], "a capability every declaring channel reports as true stays true")
-	assert.Equal(t, []any{"high"}, conflict["reasoning_supported_efforts"], "the effort list is the intersection")
-	assert.Equal(t, "high", conflict["reasoning_default_effort"])
-	_, supportsReasoningPresent := conflict["supports_reasoning"]
-	assert.False(t, supportsReasoningPresent, "a capability no channel declares must not appear")
+	_, present := imageTrueOnly["supports_images"]
+	assert.False(t, present, "a capability one routable channel does not report stays unknown")
+
+	// (b) true + false -> false.
+	imageConflict, ok := entries["image-conflict"]
+	require.True(t, ok)
+	assert.Equal(t, false, imageConflict["supports_images"], "one explicit false wins over true")
+
+	// (c) one channel declares the size, the other does not -> omitted, while the
+	// field both declare is still published.
+	contextPartial, ok := entries["context-partial"]
+	require.True(t, ok)
+	_, present = contextPartial["context_length"]
+	assert.False(t, present, "a size one routable channel does not declare stays unknown")
+	assert.Equal(t, true, contextPartial["supports_images"])
+
+	// (d) the effort intersection is empty -> omitted.
+	effortsDisjoint, ok := entries["efforts-disjoint"]
+	require.True(t, ok)
+	for _, key := range []string{"reasoning_supported_efforts", "reasoning_default_effort"} {
+		_, present = effortsDisjoint[key]
+		assert.Falsef(t, present, "an empty effort intersection must not publish %q", key)
+	}
+
+	// (e) the declared defaults conflict -> omitted, the intersection is kept.
+	defaultConflict, ok := entries["default-conflict"]
+	require.True(t, ok)
+	assert.Equal(t, []any{"high", "max"}, defaultConflict["reasoning_supported_efforts"])
+	_, present = defaultConflict["reasoning_default_effort"]
+	assert.False(t, present, "conflicting default efforts must not pick one")
+
+	// (f) every channel agrees -> published, with the smallest declared size.
+	agreed, ok := entries["agreed-model"]
+	require.True(t, ok)
+	assert.Equal(t, float64(200000), agreed["context_length"], "the smallest declared context wins")
+	assert.Equal(t, float64(32000), agreed["max_output_tokens"], "the smallest declared output wins")
+	assert.Equal(t, true, agreed["supports_images"])
+	assert.Equal(t, true, agreed["supports_reasoning"])
+	assert.Equal(t, true, agreed["supports_tool_call"])
+	assert.Equal(t, []any{"low", "high"}, agreed["reasoning_supported_efforts"], "the effort list is the intersection")
+	assert.Equal(t, "high", agreed["reasoning_default_effort"])
+	assert.Equal(t, "auto", agreed["reasoning_summary"])
+
+	// A channel outside the user's group must not contribute or block anything.
+	_, hiddenPresent := entries["other-group-model"]
+	assert.False(t, hiddenPresent)
+}
+
+func TestListModelsDoesNotBorrowSourceMetadataForMappedTarget(t *testing.T) {
+	withSelfUseModeEnabled(t)
+	db := setupModelListControllerTestDB(t)
+	createChannelModelMetadataTestUser(t, 1403, common.RoleCommonUser, "default")
+
+	// public-mapped redirects to upstream-target, but the channel only ever
+	// fetched metadata for the public name, so the target has no snapshot.
+	modelMapping := `{"public-mapped":"upstream-target"}`
+	require.NoError(t, db.Create(&model.Channel{
+		Id:           741,
+		Type:         constant.ChannelTypeOpenAI,
+		Key:          "mapped-source-key",
+		Name:         "mapped-source",
+		Group:        "default",
+		Status:       common.ChannelStatusEnabled,
+		Models:       "public-mapped",
+		ModelMapping: &modelMapping,
+	}).Error)
+	require.NoError(t, db.Create(&model.Ability{
+		Group: "default", Model: "public-mapped", ChannelId: 741, Enabled: true,
+	}).Error)
+
+	sourceContext, sourceMaxOutput := 1000000, 128000
+	trueValue := true
+	require.NoError(t, model.SaveChannelModelMetadata(741, map[string]dto.ModelCapabilities{
+		"public-mapped": {
+			ContextLength:             &sourceContext,
+			MaxOutputTokens:           &sourceMaxOutput,
+			ReasoningSupportedEfforts: []string{"low", "max"},
+			ReasoningDefaultEffort:    stringPointer("max"),
+			SupportsImages:            &trueValue,
+		},
+	}))
+
+	entries := listModelsRaw(t, 1403)
+	mapped, ok := entries["public-mapped"]
+	require.True(t, ok)
+	for key := range storedModelMetadataKeys {
+		_, present := mapped[key]
+		assert.Falsef(t, present, "the source model's %q must not be published for the mapping target", key)
+	}
+}
+
+func TestListModelsDoesNotBorrowSourceMetadataForMappedChain(t *testing.T) {
+	withSelfUseModeEnabled(t)
+	db := setupModelListControllerTestDB(t)
+	createChannelModelMetadataTestUser(t, 1404, common.RoleCommonUser, "default")
+
+	modelMapping := `{"chain-alias":"chain-hop","chain-hop":"chain-target"}`
+	require.NoError(t, db.Create(&model.Channel{
+		Id:           742,
+		Type:         constant.ChannelTypeOpenAI,
+		Key:          "chain-source-key",
+		Name:         "chain-source",
+		Group:        "default",
+		Status:       common.ChannelStatusEnabled,
+		Models:       "chain-alias",
+		ModelMapping: &modelMapping,
+	}).Error)
+	require.NoError(t, db.Create(&model.Ability{
+		Group: "default", Model: "chain-alias", ChannelId: 742, Enabled: true,
+	}).Error)
+
+	sourceContext := 1000000
+	trueValue := true
+	require.NoError(t, model.SaveChannelModelMetadata(742, map[string]dto.ModelCapabilities{
+		"chain-alias": {
+			ContextLength:             &sourceContext,
+			ReasoningSupportedEfforts: []string{"low", "high"},
+			SupportsImages:            &trueValue,
+		},
+	}))
+
+	entries := listModelsRaw(t, 1404)
+	alias, ok := entries["chain-alias"]
+	require.True(t, ok)
+	for key := range storedModelMetadataKeys {
+		_, present := alias[key]
+		assert.Falsef(t, present, "the source model's %q must not be published for the mapping chain target", key)
+	}
+}
+
+func TestGetModelCapabilitiesWithoutGroupsReturnsNothing(t *testing.T) {
+	withSelfUseModeEnabled(t)
+	db := setupModelListControllerTestDB(t)
+	createChannelModelMetadataTestUser(t, 1503, common.RoleCommonUser, "default")
+
+	require.NoError(t, db.Create(&model.Channel{
+		Id: 751, Type: constant.ChannelTypeOpenAI, Key: "group-scoped-key", Name: "group-scoped",
+		Group: "default", Status: common.ChannelStatusEnabled, Models: "group-scoped-model",
+	}).Error)
+	require.NoError(t, db.Create(&model.Ability{
+		Group: "default", Model: "group-scoped-model", ChannelId: 751, Enabled: true,
+	}).Error)
+	contextLength := 123456
+	require.NoError(t, model.SaveChannelModelMetadata(751, map[string]dto.ModelCapabilities{
+		"group-scoped-model": {ContextLength: &contextLength},
+	}))
+
+	withGroup, err := model.GetModelCapabilities([]string{"group-scoped-model"}, []string{"default"})
+	require.NoError(t, err)
+	require.Contains(t, withGroup, "group-scoped-model")
+
+	// An unresolved group set must never widen the query to every group.
+	for _, groups := range [][]string{nil, {}, {"", "  "}} {
+		withoutGroup, err := model.GetModelCapabilities([]string{"group-scoped-model"}, groups)
+		require.NoError(t, err)
+		assert.Emptyf(t, withoutGroup, "groups %q must not aggregate any channel", groups)
+	}
 }
 
 func TestListModelsResolvesModelMappingMetadataChain(t *testing.T) {
