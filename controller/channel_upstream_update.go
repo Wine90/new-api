@@ -240,14 +240,24 @@ func collectPendingUpstreamModelChangesFromModels(
 	return normalizeModelNames(pendingAdd), normalizeModelNames(pendingRemove)
 }
 
+// collectPendingUpstreamModelChanges fetches the upstream model list, stores the
+// capability metadata it carries on the channel, and reports the model list
+// changes the channel has not applied yet.
 func collectPendingUpstreamModelChanges(channel *model.Channel, settings dto.ChannelOtherSettings) (pendingAddModels []string, pendingRemoveModels []string, err error) {
-	upstreamModels, err := fetchChannelUpstreamModelIDs(channel)
+	upstreamModels, err := fetchChannelUpstreamModels(channel)
 	if err != nil {
 		return nil, nil, err
 	}
+	if saveErr := model.SaveChannelModelMetadata(channel.Id, upstreamModelCapabilities(upstreamModels)); saveErr != nil {
+		common.SysLog(common.LogText("save channel model metadata failed: channel_id=%d error=%v", channel.Id, saveErr))
+	}
+	upstreamModelIDs := make([]string, 0, len(upstreamModels))
+	for _, entry := range upstreamModels {
+		upstreamModelIDs = append(upstreamModelIDs, entry.ID)
+	}
 	pendingAddModels, pendingRemoveModels = collectPendingUpstreamModelChangesFromModels(
 		channel.GetModels(),
-		upstreamModels,
+		upstreamModelIDs,
 		settings.UpstreamModelUpdateIgnoredModels,
 		normalizeChannelModelMapping(channel),
 	)
@@ -265,7 +275,7 @@ func getUpstreamModelUpdateMinCheckIntervalSeconds() int64 {
 	return interval
 }
 
-func parseOpenAIModelIDs(body []byte) ([]string, error) {
+func parseOpenAIModels(body []byte) ([]upstreamModelEntry, error) {
 	var result struct {
 		Data *[]OpenAIModel `json:"data"`
 	}
@@ -275,11 +285,23 @@ func parseOpenAIModelIDs(body []byte) ([]string, error) {
 	if result.Data == nil {
 		return nil, fmt.Errorf("invalid OpenAI Models response: data is required")
 	}
-	ids := normalizeModelNames(lo.Map(*result.Data, func(item OpenAIModel, _ int) string {
-		return item.ID
+	entries := normalizeUpstreamModelEntries(lo.Map(*result.Data, func(item OpenAIModel, _ int) upstreamModelEntry {
+		return upstreamModelEntry{ID: item.ID, Capabilities: item.ModelCapabilities}
 	}))
-	if len(ids) == 0 {
+	if len(entries) == 0 {
 		return nil, fmt.Errorf("OpenAI Models response contains no valid model IDs")
+	}
+	return entries, nil
+}
+
+func parseOpenAIModelIDs(body []byte) ([]string, error) {
+	entries, err := parseOpenAIModels(body)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		ids = append(ids, entry.ID)
 	}
 	return ids, nil
 }
@@ -374,16 +396,76 @@ func sendFetchModelsRequest(method string, requestURL string, channel *model.Cha
 	return client.Do(request)
 }
 
+// upstreamModelEntry is one model of a channel's upstream model list: its id
+// plus the capability metadata the upstream declared for it. Capabilities stay
+// empty for the channel types whose model list carries ids only.
+type upstreamModelEntry struct {
+	ID           string
+	Capabilities dto.ModelCapabilities
+}
+
+// normalizeUpstreamModelEntries trims ids, drops empty ones and keeps the first
+// entry of a repeated id.
+func normalizeUpstreamModelEntries(entries []upstreamModelEntry) []upstreamModelEntry {
+	normalized := make([]upstreamModelEntry, 0, len(entries))
+	seen := make(map[string]struct{}, len(entries))
+	for _, entry := range entries {
+		id := strings.TrimSpace(entry.ID)
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		entry.ID = id
+		normalized = append(normalized, entry)
+	}
+	return normalized
+}
+
+func upstreamModelEntriesFromIDs(ids []string) []upstreamModelEntry {
+	return normalizeUpstreamModelEntries(lo.Map(ids, func(id string, _ int) upstreamModelEntry {
+		return upstreamModelEntry{ID: id}
+	}))
+}
+
+// upstreamModelCapabilities indexes the capabilities of fetched entries by
+// upstream model id. An id the upstream returned without declaring anything
+// maps to an empty set, which drops a snapshot that no longer applies.
+func upstreamModelCapabilities(entries []upstreamModelEntry) map[string]dto.ModelCapabilities {
+	capabilities := make(map[string]dto.ModelCapabilities, len(entries))
+	for _, entry := range entries {
+		if entry.ID == "" {
+			continue
+		}
+		capabilities[entry.ID] = entry.Capabilities
+	}
+	return capabilities
+}
+
 func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
+	entries, err := fetchChannelUpstreamModels(channel)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		ids = append(ids, entry.ID)
+	}
+	return ids, nil
+}
+
+func fetchChannelUpstreamModels(channel *model.Channel) ([]upstreamModelEntry, error) {
 	if channel.Type == constant.ChannelTypeTaskPlugin {
 		plugin, ok := jsplugin.DefaultRegistry.Get(channel.GetSetting().TaskPluginKey)
 		if !ok {
 			return nil, fmt.Errorf("task plugin %q is not registered", channel.GetSetting().TaskPluginKey)
 		}
 		if _, ok := plugin.Meta.ModelListRoute(); ok {
-			return fetchProviderPluginUpstreamModelIDs(channel, plugin)
+			return fetchProviderPluginUpstreamModels(channel, plugin)
 		}
-		return normalizeModelNames(plugin.Meta.Models), nil
+		return upstreamModelEntriesFromIDs(normalizeModelNames(plugin.Meta.Models)), nil
 	}
 	baseURL := constant.GetChannelBaseURL(channel.Type)
 	if channel.GetBaseURL() != "" {
@@ -396,7 +478,7 @@ func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		return normalizeModelNames(lo.Map(models, func(item ollama.OllamaModel, _ int) string {
+		return upstreamModelEntriesFromIDs(lo.Map(models, func(item ollama.OllamaModel, _ int) string {
 			return item.Name
 		})), nil
 	}
@@ -411,15 +493,19 @@ func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		return normalizeModelNames(models), nil
+		return upstreamModelEntriesFromIDs(models), nil
 	}
 
 	if constant.IsAdvancedCustomChannel(channel.Type) {
-		return fetchAdvancedCustomUpstreamModelIDs(channel, baseURL)
+		return fetchAdvancedCustomUpstreamModels(channel, baseURL)
 	}
 
 	if channel.Type == constant.ChannelTypeCodex {
-		return service.FetchCodexChannelModels(channel)
+		ids, err := service.FetchCodexChannelModels(channel)
+		if err != nil {
+			return nil, err
+		}
+		return upstreamModelEntriesFromIDs(ids), nil
 	}
 
 	var url string
@@ -469,18 +555,32 @@ func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
 
 	var result OpenAIModelsResponse
 	if err := common.Unmarshal(body, &result); err != nil {
-		return nil, err
-	}
-	ids := lo.Map(result.Data, func(item OpenAIModel, _ int) string {
-		if channel.Type == constant.ChannelTypeGemini {
-			return strings.TrimPrefix(item.ID, "models/")
+		// A vendor that types a capability field differently must not break model
+		// discovery, so an undecodable capability falls back to the ids only.
+		var idsOnly struct {
+			Data []struct {
+				ID string `json:"id"`
+			} `json:"data"`
 		}
-		return item.ID
-	})
-	return normalizeModelNames(ids), nil
+		if fallbackErr := common.Unmarshal(body, &idsOnly); fallbackErr != nil {
+			return nil, err
+		}
+		ids := make([]string, 0, len(idsOnly.Data))
+		for _, item := range idsOnly.Data {
+			ids = append(ids, item.ID)
+		}
+		return upstreamModelEntriesFromIDs(ids), nil
+	}
+	return normalizeUpstreamModelEntries(lo.Map(result.Data, func(item OpenAIModel, _ int) upstreamModelEntry {
+		id := item.ID
+		if channel.Type == constant.ChannelTypeGemini {
+			id = strings.TrimPrefix(id, "models/")
+		}
+		return upstreamModelEntry{ID: id, Capabilities: item.ModelCapabilities}
+	})), nil
 }
 
-func fetchAdvancedCustomUpstreamModelIDs(channel *model.Channel, baseURL string) ([]string, error) {
+func fetchAdvancedCustomUpstreamModels(channel *model.Channel, baseURL string) ([]upstreamModelEntry, error) {
 	key, _, apiErr := channel.GetNextEnabledKey()
 	if apiErr != nil {
 		return nil, fmt.Errorf("failed to get channel key: %w", apiErr)
@@ -512,15 +612,15 @@ func fetchAdvancedCustomUpstreamModelIDs(channel *model.Channel, baseURL string)
 	if err != nil {
 		return nil, sanitizeFetchModelsError(err, key)
 	}
-	return parseOpenAIModelIDs(body)
+	return parseOpenAIModels(body)
 }
 
-// fetchProviderPluginUpstreamModelIDs lists the models of a channel through
+// fetchProviderPluginUpstreamModels lists the models of a channel through
 // its plugin's /v1/models relay route, as on an Advanced Custom channel. A
 // route with the plugin converter answers in the vendor's format and
 // convertResponse turns the reply into an OpenAI model list, chaining more
 // pages when the vendor pages it.
-func fetchProviderPluginUpstreamModelIDs(channel *model.Channel, plugin *jsplugin.LoadedPlugin) ([]string, error) {
+func fetchProviderPluginUpstreamModels(channel *model.Channel, plugin *jsplugin.LoadedPlugin) ([]upstreamModelEntry, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	key, err := service.PluginModelListKey(ctx, channel, plugin)
@@ -555,7 +655,7 @@ func fetchProviderPluginUpstreamModelIDs(channel *model.Channel, plugin *jsplugi
 	if err != nil {
 		return nil, sanitizeFetchModelsError(err, key)
 	}
-	return parseOpenAIModelIDs(body)
+	return parseOpenAIModels(body)
 }
 
 // pluginKeyIndex is the index of the key line key among the channel's keys,
@@ -1101,6 +1201,10 @@ func applyChannelUpstreamModelUpdates(
 		model.BumpSyncTopic(model.SyncTopicChannels)
 		if err != nil {
 			return addModels, removeModels, remainingModels, remainingRemoveModels, true, err
+		}
+		// A removed model no longer serves its upstream snapshot.
+		if pruneErr := model.PruneChannelModelMetadata(channel); pruneErr != nil {
+			common.SysLog(common.LogText("prune channel model metadata failed: channel_id=%d error=%v", channel.Id, pruneErr))
 		}
 	}
 	return addModels, removeModels, remainingModels, remainingRemoveModels, modelsChanged, nil

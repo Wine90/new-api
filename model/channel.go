@@ -45,6 +45,10 @@ type Channel struct {
 	Group              string  `json:"group" gorm:"type:varchar(64);default:'default'"`
 	UsedQuota          int64   `json:"used_quota" gorm:"bigint;default:0"`
 	ModelMapping       *string `json:"model_mapping" gorm:"type:text"`
+	// ModelMetadata is the capability snapshot of the upstream model list,
+	// keyed by upstream model id. Only the model fetch path writes it; see
+	// GetModelMetadata.
+	ModelMetadata *string `json:"model_metadata" gorm:"type:text"`
 	//MaxInputTokens     *int    `json:"max_input_tokens" gorm:"default:0"`
 	StatusCodeMapping *string `json:"status_code_mapping" gorm:"type:varchar(1024);default:''"`
 	Priority          *int64  `json:"priority" gorm:"bigint;default:0"`
@@ -1057,6 +1061,11 @@ func EditChannelByTag(tag string, newTag *string, modelMapping *string, models *
 				err = channel.UpdateAbilities(nil)
 				if err != nil {
 					common.SysLog(common.LogText("failed to update abilities: channel_id=%d, tag=%s, error=%v", channel.Id, channel.GetTag(), err))
+				}
+				if models != nil {
+					if pruneErr := PruneChannelModelMetadata(channel); pruneErr != nil {
+						common.SysLog(common.LogText("prune channel model metadata failed: channel_id=%d error=%v", channel.Id, pruneErr))
+					}
 				}
 			}
 		}

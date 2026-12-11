@@ -31,11 +31,12 @@ import (
 )
 
 type OpenAIModel struct {
-	ID         string         `json:"id"`
-	Object     string         `json:"object"`
-	Created    int64          `json:"created"`
-	OwnedBy    string         `json:"owned_by"`
-	Metadata   map[string]any `json:"metadata,omitempty"`
+	ID       string         `json:"id"`
+	Object   string         `json:"object"`
+	Created  int64          `json:"created"`
+	OwnedBy  string         `json:"owned_by"`
+	Metadata map[string]any `json:"metadata,omitempty"`
+	dto.ModelCapabilities
 	Permission []struct {
 		ID                 string `json:"id"`
 		Object             string `json:"object"`
@@ -363,10 +364,19 @@ func FetchUpstreamModels(c *gin.Context) {
 		return
 	}
 
-	ids, err := fetchChannelUpstreamModelIDs(channel)
+	entries, err := fetchChannelUpstreamModels(channel)
 	if err != nil {
 		common.ApiErrorT(c, "Failed to fetch models: {{error}}", map[string]any{"error": err.Error()})
 		return
+	}
+	// The fetch is the only moment the upstream capability metadata is in hand,
+	// so the snapshot is stored here and the response keeps its id list.
+	if saveErr := model.SaveChannelModelMetadata(channel.Id, upstreamModelCapabilities(entries)); saveErr != nil {
+		common.SysLog(common.LogText("save channel model metadata failed: channel_id=%d error=%v", channel.Id, saveErr))
+	}
+	ids := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		ids = append(ids, entry.ID)
 	}
 
 	c.JSON(http.StatusOK, gin.H{
@@ -485,6 +495,9 @@ func SearchChannels(c *gin.Context) {
 
 	for _, datum := range pagedData {
 		clearChannelInfo(datum)
+		// The per-model capability snapshot is only useful for one channel; keep
+		// it out of a page of channels so the list response stays small.
+		datum.ModelMetadata = nil
 	}
 
 	c.JSON(http.StatusOK, gin.H{
@@ -824,6 +837,11 @@ func AddChannel(c *gin.Context) {
 	if err != nil {
 		common.ApiError(c, err)
 		return
+	}
+	// The capability snapshot is server-managed: only the upstream model fetch
+	// writes it, so a creation request cannot seed it.
+	if addChannelRequest.Channel != nil {
+		addChannelRequest.Channel.ModelMetadata = nil
 	}
 
 	// Binding a plugin needs the same permission on a New API channel as the
@@ -1444,6 +1462,18 @@ func UpdateChannel(c *gin.Context) {
 	if err != nil {
 		common.ApiError(c, err)
 		return
+	}
+	// Editing the model list or its redirection drops the capability snapshots of
+	// upstream models the channel no longer serves. Untouched ids keep theirs,
+	// because the edit itself never rewrites the column.
+	_, modelsProvided := requestData["models"]
+	_, modelMappingProvided := requestData["model_mapping"]
+	if modelsProvided || modelMappingProvided {
+		if storedChannel, loadErr := model.GetChannelById(channel.Id, true); loadErr == nil {
+			if pruneErr := model.PruneChannelModelMetadata(storedChannel); pruneErr != nil {
+				common.SysLog(common.LogText("prune channel model metadata failed: channel_id=%d error=%v", channel.Id, pruneErr))
+			}
+		}
 	}
 	model.InitChannelCache()
 	if proxyChanged {
